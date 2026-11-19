@@ -11,3 +11,6 @@ runs/
 test*
 val*
 yolo-weights/
+splits/megapose/index.csv
+# the test*/val* patterns above would hide the split files
+!splits/megapose/*_targets.txt
