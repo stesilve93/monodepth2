@@ -6,10 +6,11 @@ Both networks are built from the unchanged monodepth2 ResnetEncoder and DepthDec
                               \-> pooled features -> MLP          target box (cx, cy, log w, log h), fallback
     SegDepthNet  ResnetEncoder -> DepthDecoder (sigmoid disp)     relative depth (monodepth2 depth head)
                               \-> DepthDecoder (logits)           target mask
-                              \-> pooled features + crop meta     log distance (absolute scale)
+                              (no distance head: relative depth only)
 
-The depth head is exactly monodepth2's: its sigmoid output goes through layers.disp_to_depth, so the weights of a
-monodepth2 model (models/mono_1024x320) can initialise the encoder and both decoders.
+The depth head is exactly monodepth2's DepthDecoder: its sigmoid output is used directly as the depth
+normalised over the target to [0, 1], so the weights of a monodepth2 model (models/mono_1024x320) can
+initialise the encoder and both decoders.
 """
 import math
 import os
@@ -17,7 +18,6 @@ import os
 import torch
 import torch.nn as nn
 
-from layers import disp_to_depth
 from .depth_decoder import DepthDecoder
 from .resnet_encoder import ResnetEncoder
 
@@ -53,43 +53,42 @@ def _is_out_conv(dec, key):
 
 
 class SegDepthNet(nn.Module):
-    def __init__(self, num_layers=18, pretrained=True, use_seg=True, use_dist=True, meta_dim=3,
-                 min_rel=0.1, max_rel=10.0, init_log_dist=math.log(35.0)):
+    """Normalised depth of the target + optional target mask.
+
+    The monodepth2 depth decoder's sigmoid output IS the prediction: depth normalised over the target to [0, 1]
+    (0 = nearest, 1 = farthest point of the target). No absolute scale: for unknown targets the distance is not
+    recoverable from a single image."""
+
+    def __init__(self, num_layers=18, pretrained=True, use_seg=True, use_depth=True):
         super().__init__()
-        self.min_rel, self.max_rel = min_rel, max_rel
+        assert use_seg or use_depth, "the network needs at least one head"
         self.encoder = ResnetEncoder(num_layers, pretrained)
         ch = self.encoder.num_ch_enc
-        self.depth_decoder = DepthDecoder(ch, scales=SCALES)
+        self.depth_decoder = DepthDecoder(ch, scales=SCALES) if use_depth else None  # None = segmentation only
         self.seg_decoder = logit_decoder(ch) if use_seg else None
-        self.dist_head = None
-        if use_dist:
-            self.dist_head = nn.Sequential(nn.Linear(int(ch[-1]) + meta_dim, 256), nn.ReLU(inplace=True),
-                                           nn.Linear(256, 1))
-            nn.init.zeros_(self.dist_head[-1].weight)
-            nn.init.constant_(self.dist_head[-1].bias, init_log_dist)
 
     def init_from_monodepth2(self, model_dir):
-        decs = {"depth_decoder": (self.depth_decoder, False)}
+        decs = {}
+        if self.depth_decoder is not None:
+            decs["depth_decoder"] = (self.depth_decoder, False)
         if self.seg_decoder is not None:
             decs["seg_decoder"] = (self.seg_decoder, True)
         load_monodepth2(self.encoder, decs, model_dir)
 
-    def forward(self, image, meta=None):
-        feats = self.encoder(image)
+    def forward(self, image):
+        feats = self.encoder(image)  # may run in reduced precision under autocast
         out = {}
-        for s, disp in self.depth_decoder(feats).items():
-            out[("disp", s[1])] = disp
         if self.seg_decoder is not None:
             for s, logit in self.seg_decoder(feats).items():
                 out[("seg", s[1])] = logit
-        if self.dist_head is not None:
-            pooled = feats[-1].mean(dim=(2, 3))
-            out["log_dist"] = self.dist_head(torch.cat([pooled, meta.to(pooled.dtype)], 1)).squeeze(1)
+        # Depth always in fp32: the target's relative depth spans only a few %, and bf16 (~0.4% resolution) /
+        # fp16 outputs would quantise it. The decoder is cheap next to the data loading.
+        if self.depth_decoder is not None:
+            with torch.autocast(image.device.type, enabled=False):
+                for s, disp in self.depth_decoder([f.float() for f in feats]).items():
+                    out[("disp", s[1])] = disp
         return out
 
-    def rel_depth(self, disp):
-        """monodepth2 sigmoid disparity -> relative depth in [min_rel, max_rel]."""
-        return disp_to_depth(disp, self.min_rel, self.max_rel)[1]
 
 
 class CropNet(nn.Module):

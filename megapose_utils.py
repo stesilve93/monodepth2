@@ -25,6 +25,34 @@ def silog_loss(pred, gt, valid, lam=0.85, eps=1e-6):
     return (loss * has).sum() / has.sum().clamp(min=1)
 
 
+def grad_match_loss(pred, gt, valid, n_scales=4):
+    """Multi-scale gradient matching (Ranftl et al., MiDaS): L1 between neighbouring-pixel differences of
+    (pred - gt), on pairs of valid pixels, at strides 1, 2, 4, 8. Rewards the right slopes and edges of the target
+    surface; a flat prediction gets the largest error."""
+    v = valid.float()
+    r = (pred - gt) * v
+    per_scale = []
+    for k in range(n_scales):
+        st = 2 ** k
+        rk, vk = r[..., ::st, ::st], v[..., ::st, ::st]
+        mx, my = vk[..., :, 1:] * vk[..., :, :-1], vk[..., 1:, :] * vk[..., :-1, :]
+        g = ((rk[..., :, 1:] - rk[..., :, :-1]).abs() * mx).flatten(1).sum(1) + \
+            ((rk[..., 1:, :] - rk[..., :-1, :]).abs() * my).flatten(1).sum(1)
+        n = mx.flatten(1).sum(1) + my.flatten(1).sum(1)
+        has = n > 0
+        per_scale.append((g / n.clamp(min=1) * has).sum() / has.sum().clamp(min=1))
+    return sum(per_scale) / n_scales
+
+
+def l1_valid(pred, gt, valid):
+    """Mean |pred - gt| over valid pixels, per image, averaged over images that have valid pixels."""
+    v = valid.float()
+    n = v.flatten(1).sum(1)
+    has = n > 0
+    per_img = ((pred - gt).abs() * v).flatten(1).sum(1) / n.clamp(min=1)
+    return (per_img * has).sum() / has.sum().clamp(min=1)
+
+
 def seg_loss(logits, target, eps=1.0):
     """BCE + soft Dice; Dice keeps tiny targets (2% of a full frame) from being ignored."""
     bce = F.binary_cross_entropy_with_logits(logits, target)
@@ -38,21 +66,26 @@ def up(x, size):
     return x if x.shape[-2:] == size else F.interpolate(x, size=size, mode="bilinear", align_corners=False)
 
 
-def segdepth_losses(model, out, batch, w_depth=1.0, w_seg=1.0, w_dist=0.5):
-    """Multi-scale (monodepth2-style: each scale upsampled to the input resolution) depth + mask losses."""
-    size = batch["rel_depth"].shape[-2:]
-    scales = sorted(k[1] for k in out if isinstance(k, tuple) and k[0] == "disp")
+def segdepth_losses(model, out, batch, w_depth=1.0, w_grad=1.0, w_seg=1.0):
+    """Normalised depth (0 = nearest, 1 = farthest point of the target) + mask losses.
+    depth: L1 on each decoder scale (monodepth2-style, upsampled to the input resolution).
+    grad:  multi-scale gradient matching on the full-resolution output.
+    seg:   BCE + Dice on each scale.
+    Depth terms are skipped when the network has no depth head (segmentation-only model)."""
+    gt, valid = batch["depth_norm"], batch["valid"]
+    size = batch["mask"].shape[-2:]
+    scales = sorted({k[1] for k in out if isinstance(k, tuple) and k[0] in ("disp", "seg")})
     logs, total = {}, 0.0
-    if w_depth > 0:
-        l = sum(silog_loss(model.rel_depth(up(out[("disp", s)].float(), size)), batch["rel_depth"], batch["valid"])
-                for s in scales) / len(scales)
+    has_depth = ("disp", 0) in out
+    if w_depth > 0 and has_depth:
+        l = sum(l1_valid(up(out[("disp", s)].float(), size), gt, valid) for s in scales) / len(scales)
         logs["depth"], total = l.item(), total + w_depth * l
+    if w_grad > 0 and has_depth:
+        l = grad_match_loss(out[("disp", 0)].float(), gt, valid)
+        logs["grad"], total = l.item(), total + w_grad * l
     if w_seg > 0 and ("seg", 0) in out:
         l = sum(seg_loss(up(out[("seg", s)].float(), size), batch["mask"]) for s in scales) / len(scales)
         logs["seg"], total = l.item(), total + w_seg * l
-    if w_dist > 0 and "log_dist" in out:
-        l = F.smooth_l1_loss(out["log_dist"].float(), batch["log_ref"], beta=0.1)
-        logs["dist"], total = l.item(), total + w_dist * l
     logs["total"] = float(total)
     return total, logs
 
@@ -69,50 +102,57 @@ def cropnet_losses(out, batch, w_seg=1.0, w_box=1.0):
 # ---------------------------------------------------------------------------------------------------------------------
 # Stage 2 metrics (target pixels only)
 # ---------------------------------------------------------------------------------------------------------------------
-def _depth_errors(pred, gt):
-    ratio = torch.maximum(pred / gt, gt / pred)
-    return dict(abs_rel=(torch.abs(pred - gt) / gt).mean().item(),
-                rmse=torch.sqrt(((pred - gt) ** 2).mean()).item(),
-                d1=(ratio < 1.25).float().mean().item(),
-                d1_05=(ratio < 1.05).float().mean().item())
+def _norm_errors(pred, gt):
+    err = (pred - gt).abs()
+    return dict(mae=err.mean().item(), rmse=torch.sqrt((err ** 2).mean()).item(),
+                within_005=(err < 0.05).float().mean().item(), within_01=(err < 0.1).float().mean().item())
 
 
 @torch.no_grad()
-def segdepth_metrics(model, out, batch, use_pred_mask=True, min_px=10):
-    """Per-image metrics on GT target pixels with depth.
+def segdepth_metrics(model, out, batch, min_px=10):
+    """Per-image metrics on GT target pixels with depth; depth is normalised to [0, 1] over the target.
 
-    shape_*  relative depth after per-image median scaling (shape quality, scale-free).  rmse in metres.
-    abs_*    absolute depth = pred_rel / median(pred_rel over predicted mask) * exp(pred log_dist).  rmse in metres.
-    dist_rel |pred_dist - ref| / ref;  iou: predicted vs GT mask.
+    mae, rmse          error of the normalised depth (0-1 units)
+    mae_m              mae converted to metres with the target's GT depth range (far - near)
+    within_005/_01     share of target pixels with |error| < 0.05 / 0.1
+    flat_*             same errors for a FLAT prediction (constant = GT median): the baseline to beat
+    std_ratio          std(pred) / std(GT) over the target: ~0 = flat, 1 = right amount of relief
+    corr               correlation of pred and GT over the target: does the shape go the right way?
+    iou                predicted vs GT mask
     """
-    pred_rel = model.rel_depth(out[("disp", 0)].float())
     seg_prob = torch.sigmoid(out[("seg", 0)].float()) if ("seg", 0) in out else None
+    if ("disp", 0) not in out:  # segmentation-only model: mask metrics on every image with a visible target
+        rows = []
+        for b in range(seg_prob.shape[0]):
+            gm = batch["mask"][b, 0] > 0.5
+            if gm.sum() >= min_px:
+                rows.append(_mask_metrics(seg_prob[b, 0] > 0.5, gm))
+        return rows
+    pred = out[("disp", 0)].float()
     rows = []
-    for b in range(pred_rel.shape[0]):
+    for b in range(pred.shape[0]):
         v = batch["valid"][b, 0]
         if v.sum() < min_px:
             continue
-        ref = math.exp(batch["log_ref"][b].item())
-        pr, gt = pred_rel[b, 0][v], batch["rel_depth"][b, 0][v]
-        r = {}
-        s = gt.median() / pr.median()
-        e = _depth_errors(pr * s, gt)
-        r.update({f"shape_{k}": val for k, val in e.items()})
-        r["shape_rmse"] *= ref
+        p, g = pred[b, 0][v], batch["depth_norm"][b, 0][v]
+        r = _norm_errors(p, g)
+        r["mae_m"] = r["mae"] * batch["depth_range"][b].item()
+        r.update({f"flat_{k}": val for k, val in _norm_errors(torch.full_like(g, g.median().item()), g).items()})
+        if g.std() > 1e-6:
+            r["std_ratio"] = (p.std() / g.std()).item()
+            if p.std() > 1e-9:
+                r["corr"] = torch.corrcoef(torch.stack([p, g]))[0, 1].item()
         if seg_prob is not None:
-            pm, gm = seg_prob[b, 0] > 0.5, batch["mask"][b, 0] > 0.5
-            r["iou"] = ((pm & gm).sum() / (pm | gm).sum().clamp(min=1)).item()
-        if "log_dist" in out:
-            dist = math.exp(out["log_dist"][b].float().item())
-            r["dist_rel"] = abs(dist - ref) / ref
-            norm_region = (seg_prob[b, 0] > 0.5) if (use_pred_mask and seg_prob is not None) else v
-            if norm_region.sum() < min_px:
-                norm_region = v
-            pred_abs = pr / pred_rel[b, 0][norm_region].median() * dist
-            e = _depth_errors(pred_abs, gt * ref)
-            r.update({f"abs_{k}": val for k, val in e.items()})
+            r.update(_mask_metrics(seg_prob[b, 0] > 0.5, batch["mask"][b, 0] > 0.5))
         rows.append(r)
     return rows
+
+
+def _mask_metrics(pm, gm):
+    """iou, dice, precision (share of predicted target pixels that are target), recall (share of target found)."""
+    tp, fp, fn = (pm & gm).sum().item(), (pm & ~gm).sum().item(), (~pm & gm).sum().item()
+    return dict(iou=tp / max(tp + fp + fn, 1), dice=2 * tp / max(2 * tp + fp + fn, 1),
+                precision=tp / max(tp + fp, 1), recall=tp / max(tp + fn, 1))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -177,3 +217,97 @@ def crop_coverage(pred, gt, margin=1.2, min_side=48):
 def mean_rows(rows):
     keys = sorted({k for r in rows for k in r})
     return {k: float(np.mean([r[k] for r in rows if k in r])) for k in keys}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# TensorBoard images
+# ---------------------------------------------------------------------------------------------------------------------
+def fixed_samples(dataset, n=8):
+    """A fixed batch of `n` frames spread evenly over the dataset (i.e. over its targets), so the same examples
+    can be compared across epochs. Use on the (non-augmented) validation dataset."""
+    from torch.utils.data import default_collate
+    idx = np.linspace(0, len(dataset) - 1, min(n, len(dataset))).round().astype(int)
+    return default_collate([dataset[int(i)] for i in idx])
+
+
+def _gray3(x):
+    """(B,1,H,W) in [0,1] -> (B,3,H,W)"""
+    return x.expand(-1, 3, -1, -1)
+
+
+def _draw_boxes(images, boxes_list, colors, width=2):
+    """images (B,3,H,W) float [0,1]; boxes_list: list of (B,4) arrays in image pixels -> uint8-drawn float images."""
+    from torchvision.utils import draw_bounding_boxes
+    out = []
+    for b in range(images.shape[0]):
+        img = (images[b].clamp(0, 1) * 255).to(torch.uint8).cpu()
+        bx = torch.as_tensor(np.stack([bl[b] for bl in boxes_list]), dtype=torch.float32)
+        h, w = img.shape[-2:]
+        bx[:, 0::2], bx[:, 1::2] = bx[:, 0::2].clamp(0, w - 1), bx[:, 1::2].clamp(0, h - 1)
+        out.append(draw_bounding_boxes(img, bx, colors=colors, width=width).float() / 255)
+    return torch.stack(out)
+
+
+def square_boxes(boxes, margin=1.2, min_side=48):
+    """Square crop (as x0,y0,x1,y1) that stage 2 takes around each box."""
+    cx, cy = (boxes[:, 0] + boxes[:, 2]) / 2, (boxes[:, 1] + boxes[:, 3]) / 2
+    side = np.maximum(np.maximum(boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]) * margin, min_side)
+    return np.stack([cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2], 1)
+
+
+@torch.no_grad()
+def cropnet_panels(out, batch, margin=1.2, n=8):
+    """Per sample: [image + boxes | GT mask | predicted mask]. Boxes: green = GT, red = predicted,
+    yellow = square crop stage 2 would take around the predicted box."""
+    n = min(n, batch["image"].shape[0])
+    img = batch["image"][:n].float().cpu()
+    S = img.shape[-1]
+    k = S / FULL_SIZE
+    pred, _ = predict_boxes({key: v[:n] for key, v in out.items()})
+    gt = batch["box_px"][:n].cpu().numpy()
+    boxed = _draw_boxes(img, [gt * k, pred * k, square_boxes(pred, margin) * k], ["lime", "red", "yellow"])
+    gt_mask = _gray3(batch["mask"][:n].float().cpu())
+    pr_mask = _gray3(torch.sigmoid(out[("seg", 0)][:n].float()).cpu())
+    return torch.cat([boxed, gt_mask, pr_mask], 3)
+
+
+# magma colormap as an RGB lookup table (256, 3) in [0, 1] (from OpenCV, which returns BGR)
+_MAGMA = torch.from_numpy(cv2.applyColorMap(np.arange(256, dtype=np.uint8)[:, None], cv2.COLORMAP_MAGMA)[:, 0, ::-1]
+                          .copy()).float() / 255.0
+
+
+def _magma(d, valid, lo=0.15):
+    """(B,1,H,W) normalised depth in [0,1] -> (B,3,H,W) magma colours. The colormap is used from `lo` up (magma
+    starts at black), so the nearest parts stay distinguishable from the black background where valid = 0."""
+    idx = ((lo + (1 - lo) * d.clamp(0, 1)) * 255).round().long()[:, 0]      # (B,H,W)
+    return _MAGMA[idx].permute(0, 3, 1, 2) * valid
+
+
+@torch.no_grad()
+def segdepth_panels(model, out, batch, n=8):
+    """Per sample: [image | GT depth | predicted depth | |error| | predicted mask (if any)].
+    Depth is normalised and shown with the magma colormap: dark purple = nearest ... light yellow = farthest point
+    of the target; black = background (no GT). The prediction is shown inside the GT target region only.
+    Error (grayscale): |pred - gt|, white = 0.2 or more."""
+    n = min(n, batch["image"].shape[0])
+    img = batch["image"][:n].float().cpu()
+    if ("disp", 0) not in out:
+        # segmentation-only model: [image | GT mask | predicted mask probability | errors]
+        # errors: green = correct target, red = false positive, blue = missed target (false negative)
+        gm = batch["mask"][:n].float().cpu()
+        prob = torch.sigmoid(out[("seg", 0)][:n].float()).cpu()
+        pm = (prob > 0.5).float()
+        err = torch.cat([pm * (1 - gm), pm * gm * 0.6, (1 - pm) * gm], 1)
+        return torch.cat([img, _gray3(gm), _gray3(prob), err], 3)
+    gt, valid = batch["depth_norm"][:n].float().cpu(), batch["valid"][:n].float().cpu()
+    pred = out[("disp", 0)][:n].float().cpu()
+    err = ((pred - gt).abs() / 0.2).clamp(0, 1) * valid
+    panels = [img, _magma(gt, valid), _magma(pred, valid), _gray3(err)]
+    if ("seg", 0) in out:
+        panels.append(_gray3(torch.sigmoid(out[("seg", 0)][:n].float()).cpu()))
+    return torch.cat(panels, 3)
+
+
+def stack_rows(panels):
+    """(B,3,H,W) per-sample panel rows -> one (3, B*H, W) image (one row per sample, readable in TensorBoard)."""
+    return torch.cat(list(panels), 1)

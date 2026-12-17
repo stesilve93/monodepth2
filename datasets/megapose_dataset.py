@@ -49,11 +49,15 @@ def read_rgb(path):
 
 
 def read_depth(path):
+    """Depth in metres, >= NO_DEPTH where there is no surface. Megapose: float32 EXR (1e10 = sky).
+    SPEED+ (speed_render_depth.py): uint16 PNG in millimetres (0 = no target)."""
     d = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if d is None:
         raise IOError(f"cannot read depth {path} (is OPENCV_IO_ENABLE_OPENEXR=1 set before importing cv2?)")
     if d.ndim == 3:
         d = d[..., 0]
+    if d.dtype == np.uint16:
+        return np.where(d > 0, d.astype(np.float32) / 1000.0, np.float32(1e10))
     return d.astype(np.float32)
 
 
@@ -193,11 +197,21 @@ def square_from_box(x0, y0, x1, y1, margin=1.2, min_side=48):
     return cx, cy, side
 
 
-def jitter_square(cx, cy, side, t=0.1, s=0.15):
-    """Random shift (+-t * side) and scale (x [1/(1+s), 1+s]) to mimic an imperfect detector."""
+def jitter_square(cx, cy, side, t=0.1, s=0.15, hard_p=0.0, hard_t=0.2, hard_scale=(0.65, 1.15)):
+    """Random shift and scale of the crop to mimic an imperfect crop network.
+
+    Normal samples: shift +-t * side, scale in [1/(1+s), 1+s].
+    With probability hard_p a "hard" sample: shift +-hard_t * side, scale in hard_scale (log-uniform). Measured on
+    the validation targets, the crop network is mostly far more precise than the normal range, but ~8% of its crops
+    fall outside it, mainly crops that are too small (thin booms/antennas missed by the coarse mask) down to ~0.68x,
+    and shifts up to ~0.17 (99th percentiles). The hard samples cover that tail."""
+    if hard_p > 0 and random.random() < hard_p:
+        t, lo, hi = hard_t, math.log(hard_scale[0]), math.log(hard_scale[1])
+    else:
+        lo, hi = -math.log1p(s), math.log1p(s)
     cx += random.uniform(-t, t) * side
     cy += random.uniform(-t, t) * side
-    side *= math.exp(random.uniform(-math.log1p(s), math.log1p(s)))
+    side *= math.exp(random.uniform(lo, hi))
     return cx, cy, side
 
 
@@ -216,14 +230,62 @@ def crop_square(arr, cx, cy, side, out_size, interp, pad_value):
     return canvas, (x0, y0, side_i)
 
 
-def photometric_augment(img):
-    """img float32 [0,1] HxWx3. Exposure gain, gamma and sensor noise (keeps the black sky black-ish)."""
-    gain = random.uniform(0.7, 1.3)
-    gamma = random.uniform(0.8, 1.25)
-    img = gain * np.power(img, gamma)
-    if random.random() < 0.5:
-        img = img + np.random.normal(0.0, random.uniform(0.0, 0.02), img.shape).astype(np.float32)
-    return np.clip(img, 0.0, 1.0)
+# Photometric augmentation (image only: masks, depth and boxes are unaffected). Applied at the resolution the
+# network sees, so blur sizes are in network-input pixels. Each entry: probability and parameter range.
+PHOTO_AUG = dict(
+    gauss_blur=(0.3, (0.3, 1.2)),        # defocus / optics: Gaussian sigma in px
+    motion_blur=(0.1, (3, 7)),           # small residual attitude motion: kernel length in px, random direction
+    exposure=(0.9, (0.7, 1.3)),          # brightness gain
+    gamma=(0.7, (0.8, 1.25)),
+    contrast=(0.3, (0.85, 1.15)),        # contrast around the target's mean (pixels above 2% only: sky stays black)
+    color=(0.3, 0.05),                   # per-channel gain +-5% (white balance); no effect with --grayscale
+    shot_noise=(0.3, (0.0, 0.03)),       # signal-dependent: sigma = k * sqrt(I)
+    read_noise=(0.5, (0.0, 0.02)),       # signal-independent Gaussian noise sigma
+)
+
+
+def _motion_kernel(length, angle_deg):
+    k = np.zeros((length, length), np.float32)
+    k[length // 2, :] = 1.0
+    rot = cv2.getRotationMatrix2D(((length - 1) / 2, (length - 1) / 2), angle_deg, 1.0)
+    k = cv2.warpAffine(k, rot, (length, length))
+    return k / max(k.sum(), 1e-6)
+
+
+def photometric_augment(img, cfg=PHOTO_AUG):
+    """img float32 [0,1] HxWx3. Optics (blur) -> exposure/gamma/contrast/colour -> sensor noise -> clip."""
+    rng = np.random.default_rng(random.getrandbits(32))  # seeded from `random`: distinct per DataLoader worker
+    p = lambda name: rng.random() < cfg[name][0]
+
+    if p("gauss_blur"):
+        img = cv2.GaussianBlur(img, (0, 0), sigmaX=rng.uniform(*cfg["gauss_blur"][1]))
+    elif p("motion_blur"):
+        lo, hi = cfg["motion_blur"][1]
+        length = int(rng.integers(lo, hi + 1)) | 1  # odd length
+        img = cv2.filter2D(img, -1, _motion_kernel(length, rng.uniform(0, 180)))
+
+    if p("exposure"):
+        img = img * rng.uniform(*cfg["exposure"][1])
+    if p("gamma"):
+        img = np.power(np.clip(img, 0.0, None), rng.uniform(*cfg["gamma"][1]))
+    if p("contrast"):
+        lum = img.mean(axis=2)
+        lit = lum > 0.02
+        if lit.any():
+            mu = img[lit].mean()
+            # smooth weight (0 on the black sky, 1 above lum 0.08): a hard threshold makes blocky patches on dark parts
+            w = np.clip(lum / 0.08, 0.0, 1.0)[..., None]
+            img = img + w * (mu - img) * (1.0 - rng.uniform(*cfg["contrast"][1]))
+    if p("color"):
+        a = cfg["color"][1]
+        img = img * rng.uniform(1 - a, 1 + a, size=(1, 1, 3)).astype(np.float32)
+
+    img = np.clip(img, 0.0, 1.0)
+    if p("shot_noise"):
+        img = img + rng.standard_normal(img.shape, dtype=np.float32) * rng.uniform(*cfg["shot_noise"][1]) * np.sqrt(img)
+    if p("read_noise"):
+        img = img + rng.standard_normal(img.shape, dtype=np.float32) * rng.uniform(*cfg["read_noise"][1])
+    return np.clip(img, 0.0, 1.0).astype(np.float32)
 
 
 def to_gray3(img):
@@ -294,19 +356,34 @@ class MegaposeCropDataset(Dataset):
         "pred"  boxes predicted by the crop network: `boxes` = DataFrame with target, frame_id, x0, y0, x1, y1.
         "full"  the whole frame (full-frame baselines: depth only / segmentation + depth).
 
-    Returns: image (3,S,S); mask (1,S,S); rel_depth (1,S,S) = depth/ref_depth on valid pixels, 0 elsewhere;
-    valid (1,S,S) bool = target mask & depth available & rel within rel_bounds; log_ref () = log(ref_depth); meta (3,) =
-    (log(crop_side/fx), (crop_cx-cx)/fx, (crop_cy-cy)/fy); crop (3,) = (x0, y0, side) in full-frame pixels; idx.
+    Depth target: NORMALISED depth in [0, 1] over the target, per image:
+        depth_norm = clip((depth - near) / (far - near), 0, 1),  0 = nearest, 1 = farthest point of the target,
+    where near/far are the `norm_pct` percentiles (default 1st/99th, robust to single edge pixels / boom tips) of
+    the target's depth over the FULL frame, so a crop that cuts part of the target does not change the scale.
+    Background (space, Earth) is not supervised.
+
+    Returns: image (3,S,S); mask (1,S,S); depth_norm (1,S,S) on valid pixels, 0 elsewhere; valid (1,S,S) bool =
+    target mask & depth available & not background seen through gaps; depth_range () = far - near in metres (to
+    express errors in metres); meta (3,) = (log(crop_side/fx), (crop_cx-cx)/fx, (crop_cy-cy)/fy); crop (3,) =
+    (x0, y0, side) in full-frame pixels; idx.
     """
 
     def __init__(self, root, index_df, crop_mode="gt", out_size=320, margin=1.2, min_side=48,
-                 jitter_t=0.1, jitter_s=0.15, augment=False, boxes=None, grayscale=False, rel_bounds=(0.1, 10.0)):
+                 jitter_t=0.1, jitter_s=0.15, augment=False, boxes=None, grayscale=False, rel_bounds=(0.5, 2.0),
+                 hard_p=0.2, hard_t=0.2, hard_scale=(0.65, 1.15), norm_pct=(1.0, 99.0), min_range_rel=1e-3,
+                 camera=None, load_depth=True):
         assert crop_mode in ("gt", "pred", "full")
-        self.rel_bounds = rel_bounds
+        # load_depth=False (segmentation-only training): the depth file, the slowest read, is never opened;
+        # depth_norm / valid / depth_range are returned as zeros
+        self.load_depth = load_depth
+        # rel_bounds: target pixels with depth outside [0.5, 2] x median are background (Earth, ~1000 km) seen
+        # through gaps of the silhouette (only 0.04% of target pixels): excluded before normalising
+        self.rel_bounds, self.norm_pct, self.min_range_rel = rel_bounds, norm_pct, min_range_rel
         self.root, self.df = root, index_df.reset_index(drop=True)
         self.crop_mode, self.out_size, self.margin, self.min_side = crop_mode, out_size, margin, min_side
         self.jitter_t, self.jitter_s, self.augment, self.grayscale = jitter_t, jitter_s, augment, grayscale
-        self.cam = load_camera(root)
+        self.hard_p, self.hard_t, self.hard_scale = hard_p, hard_t, hard_scale
+        self.cam = camera or load_camera(root)  # dict fx, fy, cx, cy (pixels); SPEED+ passes its own
         self.boxes = None
         if crop_mode == "pred":
             assert boxes is not None, "crop_mode='pred' needs predicted boxes"
@@ -318,22 +395,40 @@ class MegaposeCropDataset(Dataset):
     def __len__(self):
         return len(self.df)
 
-    def _square(self, r):
-        if self.crop_mode == "full":
-            return FULL_SIZE / 2, FULL_SIZE / 2, FULL_SIZE
+    def _square(self, r, hw=(FULL_SIZE, FULL_SIZE)):
+        if self.crop_mode == "full":  # whole frame; non-square images (SPEED+ 1920x1200) are padded to a square
+            return hw[1] / 2, hw[0] / 2, max(hw)
         box = (r.x0, r.y0, r.x1, r.y1) if self.crop_mode == "gt" else self.boxes[(r.target, int(r.frame_id))]
         cx, cy, side = square_from_box(*box, margin=self.margin, min_side=self.min_side)
         if self.crop_mode == "gt" and self.augment:
-            cx, cy, side = jitter_square(cx, cy, side, self.jitter_t, self.jitter_s)
+            cx, cy, side = jitter_square(cx, cy, side, self.jitter_t, self.jitter_s,
+                                         self.hard_p, self.hard_t, self.hard_scale)
         return cx, cy, side
+
+    def _near_far(self, depth, mask, ref):
+        """Robust nearest/farthest depth of the target over the full frame (None if the target is ~flat)."""
+        d = depth[mask & (depth < NO_DEPTH)]
+        d = d[(d > self.rel_bounds[0] * ref) & (d < self.rel_bounds[1] * ref)]
+        if d.size < 20:
+            return None
+        near, far = np.percentile(d, self.norm_pct)
+        if far - near < self.min_range_rel * ref:  # no measurable relief: normalisation would only amplify noise
+            return None
+        return float(near), float(far)
 
     def __getitem__(self, i):
         r = self.df.iloc[i]
         img = read_rgb(os.path.join(self.root, r.rgb))
-        depth = read_depth(os.path.join(self.root, r.depth))
-        mask = read_mask(os.path.join(self.root, r.mask_path)).astype(np.uint8) * 255
+        mask_b = read_mask(os.path.join(self.root, r.mask_path))
+        ref = float(r.ref_depth)
+        if self.load_depth:
+            depth = read_depth(os.path.join(self.root, r.depth))
+            nf = self._near_far(depth, mask_b, ref)
+        else:
+            depth, nf = np.full(mask_b.shape, 1e10, np.float32), None
+        mask = mask_b.astype(np.uint8) * 255
 
-        cx, cy, side = self._square(r)
+        cx, cy, side = self._square(r, img.shape[:2])
         S = self.out_size
         img_interp = cv2.INTER_AREA if side > S else cv2.INTER_LINEAR
         img_c, (x0, y0, side_i) = crop_square(img, cx, cy, side, S, img_interp, 0)
@@ -349,19 +444,21 @@ class MegaposeCropDataset(Dataset):
             img_c, mask_c, depth_c = img_c[:, ::-1], mask_c[:, ::-1], depth_c[:, ::-1]
             meta[1] = -meta[1]
 
-        ref = float(r.ref_depth)
-        rel = depth_c / ref
-        # target pixels with depth; pixels far outside the target's depth range are background (Earth, ~1000 km)
-        # seen through gaps of the silhouette and are not used as supervision
-        valid = mask_c & (depth_c < NO_DEPTH) & (rel > self.rel_bounds[0]) & (rel < self.rel_bounds[1])
-        rel = np.where(valid, rel, 0.0).astype(np.float32)
+        valid = mask_c & (depth_c < self.rel_bounds[1] * ref) & (depth_c > self.rel_bounds[0] * ref)
+        if nf is None:
+            valid = np.zeros_like(valid)
+            norm, depth_range = np.zeros(valid.shape, np.float32), 0.0
+        else:
+            near, far = nf
+            norm = np.where(valid, np.clip((depth_c - near) / (far - near), 0.0, 1.0), 0.0).astype(np.float32)
+            depth_range = far - near
 
         return {
             "image": _image_tensor(img_c, self.augment, self.grayscale),
             "mask": torch.from_numpy(np.ascontiguousarray(mask_c)[None].astype(np.float32)),
-            "rel_depth": torch.from_numpy(np.ascontiguousarray(rel)[None]),
+            "depth_norm": torch.from_numpy(np.ascontiguousarray(norm)[None]),
             "valid": torch.from_numpy(np.ascontiguousarray(valid)[None]),
-            "log_ref": torch.tensor(math.log(ref), dtype=torch.float32),
+            "depth_range": torch.tensor(depth_range, dtype=torch.float32),
             "meta": torch.from_numpy(meta),
             "crop": torch.tensor([x0, y0, side_i], dtype=torch.float32),
             "idx": i,

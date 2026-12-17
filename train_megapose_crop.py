@@ -21,7 +21,8 @@ from torch.utils.tensorboard import SummaryWriter
 
 from datasets.megapose_dataset import (MegaposeFullDataset, load_index, load_splits, save_splits,
                                        splits_from_checkpoint)
-from megapose_utils import box_iou, crop_coverage, cropnet_losses, decode_box_param, mean_rows, predict_boxes
+from megapose_utils import (box_iou, crop_coverage, cropnet_losses, cropnet_panels, decode_box_param, fixed_samples,
+                            mean_rows, predict_boxes, stack_rows)
 from networks.megapose_nets import CropNet
 
 DEFAULT_ROOT = "/home/mbussolino/Documents/Datasets/MegaposeDataset"
@@ -157,6 +158,7 @@ def main():
         json.dump({k: v for k, v in vars(a).items() if k != "splits"}, f, indent=2)
     save_splits(a.splits, save_dir)
     writer = SummaryWriter(run_dir)
+    val_vis = fixed_samples(val_loader.dataset, 8)  # same validation frames every epoch, spread over the targets
     best, step = -1.0, 0
 
     for epoch in range(a.epochs):
@@ -182,9 +184,7 @@ def main():
                     writer.add_scalar(f"train/{k}", v, step)
                 writer.add_scalar("train/lr", sched.get_last_lr()[0], step)
             if step % 500 == 0:
-                writer.add_images("train/image", batch["image"][:4], step)
-                writer.add_images("train/gt_mask", batch["mask"][:4], step)
-                writer.add_images("train/pred_mask", torch.sigmoid(out[("seg", 0)][:4].float()), step)
+                writer.add_image("train/boxes_gtmask_predmask", stack_rows(cropnet_panels(out, batch, a.margin, 4)), step)
             if i % 200 == 0:
                 print(f"ep {epoch} it {i}/{steps_per_epoch} " + " ".join(f"{k}={v:.4f}" for k, v in logs.items())
                       + f" ({(time.time() - t0) / (i + 1):.2f}s/it)", flush=True)
@@ -192,6 +192,11 @@ def main():
         res, _, _ = run_eval(model, val_loader, a, device)
         for k, v in res.items():
             writer.add_scalar(f"val/{k}", v, epoch)
+        # boxes: green = GT, red = predicted, yellow = square crop stage 2 takes; then GT mask | predicted mask
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=scaler.is_enabled()):
+            vb = to_device(val_vis, device)
+            writer.add_image("val/boxes_gtmask_predmask",
+                             stack_rows(cropnet_panels(model(vb["image"]), vb, a.margin)), epoch)
         print(f"== epoch {epoch} ({time.time() - t0:.0f}s) val: " +
               " ".join(f"{k}={v:.4f}" for k, v in res.items()), flush=True)
         save(model, a, os.path.join(save_dir, "last.pth"), epoch, res)
